@@ -1,3 +1,5 @@
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
 import { createMcpHandler } from "mcp-handler";
 import { Resend } from "resend";
 import { z } from "zod";
@@ -17,19 +19,74 @@ const LocaleInput = LocaleSchema.default("es").describe(
   'Content language: "es" (Spanish, default) or "en" (English).',
 );
 
-// --- Simple per-instance in-memory rate limit for the contact tool. ---
-const CONTACT_MAX_CALLS = 5;
-const CONTACT_WINDOW_MS = 10 * 60 * 1000;
+// --- Rate limit for the contact tool. ---
+// With Upstash Redis connected (the Vercel Marketplace integration sets
+// KV_REST_API_URL / KV_REST_API_TOKEN) the limits are shared by every
+// instance: per caller IP plus a global daily cap. Without it (local dev, or
+// Redis unreachable) it falls back to a per-instance in-memory limit.
+const CONTACT_PER_IP_MAX = 3; // per hour
+const CONTACT_DAILY_MAX = 20;
+const CONTACT_MEMORY_MAX = 5;
+const CONTACT_MEMORY_WINDOW_MS = 10 * 60 * 1000;
+
+const redisUrl =
+  process.env.KV_REST_API_URL ?? process.env.UPSTASH_REDIS_REST_URL;
+const redisToken =
+  process.env.KV_REST_API_TOKEN ?? process.env.UPSTASH_REDIS_REST_TOKEN;
+const redis =
+  redisUrl && redisToken ? new Redis({ url: redisUrl, token: redisToken }) : null;
+
+const contactPerIp = redis
+  ? new Ratelimit({
+      redis,
+      limiter: Ratelimit.slidingWindow(CONTACT_PER_IP_MAX, "1 h"),
+      prefix: "mcp-contact:ip",
+    })
+  : null;
+const contactDaily = redis
+  ? new Ratelimit({
+      redis,
+      limiter: Ratelimit.fixedWindow(CONTACT_DAILY_MAX, "1 d"),
+      prefix: "mcp-contact:day",
+    })
+  : null;
+
 let contactTimestamps: number[] = [];
 
-function contactIsRateLimited(): boolean {
+function memoryIsRateLimited(): boolean {
   const now = Date.now();
   contactTimestamps = contactTimestamps.filter(
-    (t) => now - t < CONTACT_WINDOW_MS,
+    (t) => now - t < CONTACT_MEMORY_WINDOW_MS,
   );
-  if (contactTimestamps.length >= CONTACT_MAX_CALLS) return true;
+  if (contactTimestamps.length >= CONTACT_MEMORY_MAX) return true;
   contactTimestamps.push(now);
   return false;
+}
+
+// Vercel overwrites x-real-ip / x-forwarded-for with the real client IP, so
+// callers can't spoof them to dodge the per-IP limit.
+function callerIp(req: Request | undefined): string {
+  const headers = req?.headers;
+  return (
+    headers?.get("x-real-ip") ??
+    headers?.get("x-forwarded-for")?.split(",")[0]?.trim() ??
+    "unknown"
+  );
+}
+
+async function contactIsRateLimited(req: Request | undefined): Promise<boolean> {
+  if (!contactPerIp || !contactDaily) return memoryIsRateLimited();
+  try {
+    const perIp = await contactPerIp.limit(callerIp(req));
+    // A Redis timeout lets the call through; don't fail open on it.
+    if (perIp.reason === "timeout") return memoryIsRateLimited();
+    if (!perIp.success) return true;
+    const daily = await contactDaily.limit("global");
+    if (daily.reason === "timeout") return memoryIsRateLimited();
+    return !daily.success;
+  } catch {
+    return memoryIsRateLimited();
+  }
 }
 
 function textResult(text: string) {
@@ -176,7 +233,7 @@ const handler = createMcpHandler(
             ),
         }),
       },
-      async ({ name, contact_info, message, purpose }) => {
+      async ({ name, contact_info, message, purpose }, ctx) => {
         const apiKey = process.env.RESEND_API_KEY;
         if (!apiKey) {
           return textResult(
@@ -184,9 +241,9 @@ const handler = createMcpHandler(
               `Please reach Sofia directly at ${CONTACT_EMAIL}.`,
           );
         }
-        if (contactIsRateLimited()) {
+        if (await contactIsRateLimited(ctx.http?.req)) {
           return errorResult(
-            "Rate limit exceeded: at most 5 contact messages per 10 minutes. " +
+            "Rate limit exceeded for the contact tool. " +
               `Please try again later or email ${CONTACT_EMAIL} directly.`,
           );
         }
